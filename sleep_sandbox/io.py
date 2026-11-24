@@ -8,12 +8,15 @@ import warnings
 
 import numpy as np
 import pandas as pd
+from scipy import signal
 import spikeinterface.full as si
+import spikeinterface.preprocessing as spre
 
 from pathlib import Path
 
 _SUFFIX_RE = re.compile(r"AmplifierData_(\d+)\.bin$")
 _SHANK_RE = re.compile(r"_shank_?(\d+)\.zarr$")
+_CLUMP_RE = re.compile(r"_clump(\d+)$")
 
 
 def find_amplifier_files(session_dir, probe, suffixes=None):
@@ -185,6 +188,26 @@ def load_input_recording(zarr_paths):
         rec.set_property("group", np.full(rec.get_num_channels(), int(m.group(1))))
         recs.append(rec)
     return recs[0] if len(recs) == 1 else si.aggregate_channels(recs)
+
+
+def load_clump_recordings(epoch_dir, probe, pp_cfg):
+    """(lfp, emg) from upstream per-clump SI binary folders (one shank each, 'group' = shank), filtered per
+    config 'preprocessing'. Filters output float32 so the small 300-600 Hz EMG is not re-quantised to int16."""
+    recs = []
+    for d in sorted(Path(epoch_dir).glob(f"*_{probe}_clump*"), key=lambda p: int(_CLUMP_RE.search(p.name).group(1))):
+        rec = si.load(d)
+        if pp_cfg["left_column_only"]:
+            x = rec.get_channel_locations()[:, 0]
+            rec = rec.select_channels(rec.channel_ids[x == x.min()])
+        recs.append(rec)
+    rec = si.aggregate_channels(recs).remove_channels(pp_cfg["exclude_channels"])
+    filt = dict(filter_order=pp_cfg["filter_order"], margin_ms=pp_cfg["margin_ms"], dtype="float32")
+    # SI's filter() (0.106) rejects btype='lowpass', so pass the same Butterworth design as coefficients.
+    lowpass_sos = signal.iirfilter(pp_cfg["filter_order"], pp_cfg["lfp_lowpass_hz"], fs=rec.get_sampling_frequency(),
+                                   btype="lowpass", ftype="butter", output="sos")
+    lfp = spre.filter(rec, coeff=lowpass_sos, **filt)
+    emg = spre.highpass_filter(rec, freq_min=pp_cfg["emg_highpass_hz"], **filt)
+    return lfp, emg
 
 
 # --- BNO055 IMU streams ------------------------------------------------------

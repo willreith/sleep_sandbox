@@ -215,8 +215,8 @@ def band_power(spec, freqs, band):
 
 
 def theta_ratio(spec, freqs, convention):
-    """theta-band / denominator-band power per time bin, for the given convention."""
-    b = THETA_BANDS[convention]
+    """theta-band / denominator-band power per time bin; convention is a THETA_BANDS name or a {theta, denom} dict."""
+    b = THETA_BANDS[convention] if isinstance(convention, str) else convention
     return band_power(spec, freqs, b["theta"]) / band_power(spec, freqs, b["denom"])
 
 

@@ -6,6 +6,7 @@ on whole seconds, so the per-chunk outputs together equal a whole-recording run 
 Usage: python compute_emg.py [--chunk N] [--probe ProbeB] [--shanks 0 1 2 3] [--experiment NAME]
 --chunk N computes one midday_chunks chunk (output emg_chunkNN.*); without it, the whole recording (emg.*).
 --experiment and --zarr-pattern point it at another session's zarrs; the defaults are abcEphys01's.
+--epoch-dir reads upstream SI binary clump folders (abcEphys02) via load_clump_recordings instead.
 """
 
 import os
@@ -18,7 +19,9 @@ import numpy as np
 import yaml
 from dotenv import load_dotenv
 
-from sleep_sandbox.io import load_session_timeline, midday_chunks, load_input_recording
+import pandas as pd
+
+from sleep_sandbox.io import load_session_timeline, midday_chunks, load_input_recording, load_clump_recordings
 from sleep_sandbox.analysis import make_emg_pairs, emg_from_lfp
 
 repo_root = Path(__file__).resolve().parent.parent
@@ -27,6 +30,8 @@ load_dotenv(repo_root / ".env")
 parser = argparse.ArgumentParser()
 parser.add_argument("--emg-dir", type=Path, default=Path(os.environ["PREPRO_EMG_DIR"]),
                     help="dir of per-shank EMG zarrs; its name (e.g. emg_pp_no_cmr) goes into the output path")
+parser.add_argument("--epoch-dir", type=Path, default=None,
+                    help="upstream clump-folder epoch dir (name = start time); replaces --emg-dir/--csv")
 parser.add_argument("--chunk", type=int, default=None, help="midday_chunks index; omit for the whole recording")
 parser.add_argument("--probe", default="ProbeB")
 parser.add_argument("--shanks", type=int, nargs="+", default=[0, 1, 2, 3])
@@ -36,17 +41,24 @@ parser.add_argument("--experiment", default="abcEphys01", help="names the --csv 
 parser.add_argument("--zarr-pattern", default="emg_pp_{probe}_shank_{shank}.zarr",
                     help="EMG zarr filename in --emg-dir")
 parser.add_argument("--out-base", type=Path, default=None)
+parser.add_argument("--config", type=Path, default=repo_root / "config/sleep_scoring.yml")
 args = parser.parse_args()
 
 out_base = args.out_base or repo_root / "data" / "derivatives" / args.experiment
 csv_path = args.csv or args.emg_dir.parent / f"{args.experiment}_{args.probe[-1].upper()}_ephys_paths.csv"
-zarr_paths = [args.emg_dir / args.zarr_pattern.format(probe=args.probe, shank=s) for s in args.shanks]
+zarr_paths = [] if args.epoch_dir else [args.emg_dir / args.zarr_pattern.format(probe=args.probe, shank=s)
+                                        for s in args.shanks]
 
-with open(repo_root / "config/sleep_scoring.yml") as f:
-    emg_cfg = yaml.safe_load(f)["emg"]
+with open(args.config) as f:
+    cfg = yaml.safe_load(f)
+emg_cfg = cfg["emg"]
 
-rec_start, _ = load_session_timeline(csv_path)
-rec = load_input_recording(zarr_paths)
+if args.epoch_dir:
+    rec_start = pd.Timestamp(args.epoch_dir.name)   # nominal fs from here on; gaps ignored
+    _, rec = load_clump_recordings(args.epoch_dir, args.probe, cfg["preprocessing"])
+else:
+    rec_start, _ = load_session_timeline(csv_path)
+    rec = load_input_recording(zarr_paths)
 groups = np.asarray(rec.get_property("group"))
 pairs, combos = make_emg_pairs(groups, n_pairs=emg_cfg["n_pairs"], min_shank_dist=emg_cfg["min_shank_dist"],
                                seed=emg_cfg["seed"])
@@ -74,13 +86,14 @@ nan_frac = float(np.isnan(emg).mean())
 print(f"{len(emg)} windows in {runtime_s / 3600:.2f} h; NaN fraction {nan_frac:.4%} "
       f"({nan_frac * len(emg) * emg_cfg['window_s'] / 3600:.2f} h)", flush=True)
 
-out = out_base / args.emg_dir.name / f"{args.probe}_shanks{''.join(map(str, args.shanks))}"
+out = out_base / (args.epoch_dir or args.emg_dir).name / f"{args.probe}_shanks{''.join(map(str, args.shanks))}"
 out.mkdir(parents=True, exist_ok=True)
 np.savez(out / f"{stem}.npz", emg=emg, times=times, pairs=pairs, pair_channel_ids=np.asarray(rec.channel_ids)[pairs],
          win_s=emg_cfg["window_s"])
 (out / f"{stem}.json").write_text(json.dumps({
     **chunk_meta,
-    "zarr_paths": [str(p) for p in zarr_paths], "rec_start": str(rec_start),
+    "zarr_paths": [str(p) for p in zarr_paths], "epoch_dir": str(args.epoch_dir) if args.epoch_dir else None,
+    "preprocessing": cfg.get("preprocessing"), "rec_start": str(rec_start),
     "emg_config": emg_cfg, "combos": [list(map(int, c)) for c in combos],
     "n_windows": len(emg), "nan_fraction": nan_frac, "runtime_s": runtime_s,
 }, indent=2))

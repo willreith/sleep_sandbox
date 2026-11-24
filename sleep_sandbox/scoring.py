@@ -115,8 +115,6 @@ def score_recording(recording_lfp, recording_emg, scoring_config,
                               n_freq_bins=spec_cfg["n_freq_bins"])
     step_s = spec_cfg["step_s"]
     smooth_win_s = scoring_config["smoothing"]["window_s"]
-    bt_startbins = scoring_config["bimodal_threshold"]["startbins"]
-    bt_maxbins = scoring_config["bimodal_threshold"]["maxbins"]
     thresh_cfg = scoring_config["threshold"]
     dur_cfg = scoring_config["duration_criteria"]
 
@@ -133,9 +131,9 @@ def score_recording(recording_lfp, recording_emg, scoring_config,
         sw_trace, fs, pc=pc_index, orientation_freq_hz=orientation_freq_hz,
         mode="refit" if sw_basis is None else "global", basis=sw_basis, **spectrogram_kwargs)
 
-    # Theta: peakTH channel selection, then the concordant convention's ratio on that channel.
+    # Theta: peakTH channel selection, then the theta.theta / theta.denom ratio on that channel.
     peak_band = scoring_config["theta"]["channel_peak_band"]
-    concordant_conv = scoring_config["theta"]["concordant_convention"]
+    th_band = {k: tuple(scoring_config["theta"][k]) for k in ("theta", "denom")}
     if theta_conventions is None:
         theta_conventions = scoring_config["theta"].get("report_conventions", [])
     th_rec = recording_lfp if th_recording is None else th_recording
@@ -146,10 +144,10 @@ def score_recording(recording_lfp, recording_emg, scoring_config,
             th_rec, fs, theta=tuple(peak_band["theta"]), denom=tuple(peak_band["denom"]),
             stride=channel_stride, **spectrogram_kwargs)
     print(f"  [score_recording] theta channel = {th_channel}; computing ratio(s) "
-          f"({concordant_conv} + {theta_conventions})...", flush=True)
+          f"({th_band} + {theta_conventions})...", flush=True)
     th_trace = th_rec.get_traces(channel_ids=[th_rec.channel_ids[th_channel]]).squeeze()
     th_spec, th_freqs, _ = log_spectrogram(th_trace, fs, **spectrogram_kwargs)
-    th_ratio = theta_ratio(th_spec, th_freqs, concordant_conv)
+    th_ratio = theta_ratio(th_spec, th_freqs, th_band)
     # NB: all extra conventions reuse this same peakTH channel/spectrogram -- only the band
     # definition varies, not the channel. Each convention picking its own best channel (as the
     # notebook's diagnostic comparison does, via select_theta_channel/dip-test) is a possible
@@ -182,16 +180,15 @@ def score_recording(recording_lfp, recording_emg, scoring_config,
         return smooth_norm(np.where(nodata, np.nan, x), step_s=step_s, win_s=smooth_win_s)
 
     sw_metric = masked_smooth(sw_pc1)
-    sw_thresh = find_thresh(sw_metric, thresh_cfg["method"], bt_startbins, bt_maxbins,
-                            thresh_cfg["kde_grid_n"], thresh_cfg["min_prominence_frac"],
-                            label="slow_wave")
+    sw_thresh = find_thresh(sw_metric, thresh_cfg["method"], grid_n=thresh_cfg["kde_grid_n"],
+                            min_prominence_frac=thresh_cfg["min_prominence_frac"], label="slow_wave")
     theta_metric = masked_smooth(th_ratio)
     extra_theta = {f"theta_metric_{conv}": masked_smooth(r) for conv, r in extra_ratios.items()}
     motion_metric = masked_smooth(emg_b)
 
     print("  [score_recording] movement-conditioned theta threshold + states...", flush=True)
-    states = classify(sw_metric, theta_metric, motion_metric, sw_thresh, bt_startbins, bt_maxbins,
-                      thresh_cfg["method"], thresh_cfg["kde_grid_n"], dt=step_s,
+    states = classify(sw_metric, theta_metric, motion_metric, sw_thresh,
+                      method=thresh_cfg["method"], grid_n=thresh_cfg["kde_grid_n"], dt=step_s,
                       merge_shorter_than_s=dur_cfg["merge_shorter_than_s"],
                       min_state_s=dur_cfg["min_state_s"],
                       microarousal_max_s=dur_cfg["microarousal_max_s"],

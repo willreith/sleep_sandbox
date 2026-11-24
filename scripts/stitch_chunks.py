@@ -1,12 +1,13 @@
 """Stitch the per-chunk scoring results into one multi-day hypnogram on an absolute UTC axis.
 
-Usage: python stitch_chunks.py --scoring DIR [--out PNG] [--cols 7200]
+Usage: python stitch_chunks.py --scoring DIR [--out PNG] [--cols 7200] [--title TEXT]
 """
 
 import json
 import argparse
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import yaml
@@ -19,7 +20,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--scoring", type=Path, required=True, help="dir holding the chunk* folders")
 parser.add_argument("--out", type=Path, default=None)
 parser.add_argument("--cols", type=int, default=7200, help="columns per 24 h row")
+parser.add_argument("--title", default=None, help="figure title (default: experiment and recording dir names)")
 args = parser.parse_args()
+
+# Rig light schedule from src/calibration/lightcycle.py, in UK local time (not imported: it writes a
+# CSV on import): light until 07:00, twilight 07-08, dark 08-19, twilight 19-20, light from 20:00.
+LIGHT_TZ = ZoneInfo("Europe/London")
 
 COL = {"REM": "red", "NREM": "#0022ee", "wake": "#83008f", "nodata": "0.65"}
 LANES = [("wake", "wake"), ("REM", "rem"), ("NREM", "nrem")]   # top to bottom
@@ -44,30 +50,43 @@ assert np.allclose(np.diff(ta), step), "times_abs is not contiguous across chunk
 dt_col = 24 * 3600 / args.cols                      # 12 s at the default 7200
 XMIN = -2.0                                         # chunk00 starts before its row's midday
 
+
+def row_hours(r, p):
+    """Bin times as hours from 12:00 UTC on the chunk's start day (the row origin)."""
+    t0 = datetime.fromisoformat(p["chunk"]["t_start"])
+    origin = t0.replace(hour=12, minute=0, second=0, microsecond=0)
+    return (r["times_abs"] - (origin - rec_start).total_seconds()) / 3600
+
+
+# the last chunk can run past the next midday (a short tail is merged into it), so rows span the longest chunk
+XMAX = max(24.0, float(np.ceil(max(row_hours(r, p)[-1] for r, p in zip(res, prov)))))
+utc_off_h = rec_start.replace(tzinfo=timezone.utc).astimezone(LIGHT_TZ).utcoffset().total_seconds() / 3600
+
 fig, all_ax = plt.subplots(len(chunks) + 1, 1, figsize=(28, 2.05 * len(chunks) + 2.2), dpi=320,
                            sharex=True, gridspec_kw={"height_ratios": [0.36] + [1] * len(chunks)})
 cyc, axes = all_ax[0], all_ax[1:]
 
-hh = np.linspace(XMIN, 24, 4000)                     # 19-06 light, 07-18 dark, 1 h twilight ramps
-hr = (hh + 12) % 24
-lum = np.select([(hr >= 19) | (hr < 6), (hr >= 7) & (hr < 18)], [2, 0], default=1)
-cyc.imshow(lum[None], extent=(XMIN, 24, 0, 1), aspect="auto", vmin=-0.5, vmax=2.5,
+hh = np.linspace(XMIN, XMAX, 4000)
+hr = (hh + 12 + utc_off_h) % 24                      # local clock hour
+lum = np.select([(hr >= 20) | (hr < 7), (hr >= 8) & (hr < 19)], [2, 0], default=1)
+cyc.imshow(lum[None], extent=(XMIN, XMAX, 0, 1), aspect="auto", vmin=-0.5, vmax=2.5,
            interpolation="nearest",
            cmap=matplotlib.colors.ListedColormap(["#151515", "#8a8574", "#fff4cf"]))
-for xt, lb, c in ((3.0, "dark", "0.85"), (12.5, "light", "0.15"), (21.5, "dark", "0.85")):
-    cyc.text(xt, 0.5, lb, ha="center", va="center", color=c, fontsize=17, fontweight="bold")
+edges = np.flatnonzero(np.diff(lum)) + 1
+for a, b in zip(np.r_[0, edges], np.r_[edges, len(lum)]):   # label each dark/light run wide enough to hold text
+    if lum[a] != 1 and hh[b - 1] - hh[a] > 2:
+        cyc.text((hh[a] + hh[b - 1]) / 2, 0.5, "light" if lum[a] == 2 else "dark", ha="center", va="center",
+                 color="0.15" if lum[a] == 2 else "0.85", fontsize=17, fontweight="bold")
 cyc.text(-0.055, 0.5, "light cycle", transform=cyc.transAxes, ha="center", va="center",
          color="black", fontsize=24)
-cyc.set(xlim=(XMIN, 24), ylim=(0, 1), yticks=[])
+cyc.set(xlim=(XMIN, XMAX), ylim=(0, 1), yticks=[])
 cyc.tick_params(bottom=False)
 for sp in cyc.spines.values():
     sp.set(color="0.75", linewidth=1.0)
 for i, (ax, d, r, s_, p) in enumerate(zip(np.atleast_1d(axes), chunks, res, summ, prov)):
-    t0 = datetime.fromisoformat(p["chunk"]["t_start"])
-    origin = t0.replace(hour=12, minute=0, second=0, microsecond=0)
-    x = (r["times_abs"] - (origin - rec_start).total_seconds()) / 3600
+    x = row_hours(r, p)
 
-    col = ((x - x[0]) * 3600 / dt_col).astype(int)   # own extent, so no blank pad in short rows
+    col =((x - x[0]) * 3600 / dt_col).astype(int)   # own extent, so no blank pad in short rows
     ncol = col[-1] + 1
     x1 = x[0] + dt_col / 3600 * ncol
 
@@ -97,15 +116,15 @@ for i, (ax, d, r, s_, p) in enumerate(zip(np.atleast_1d(axes), chunks, res, summ
             fontsize=32)
     ax.text(-0.052, 0.26, f"no data {100 * r['nodata'].mean():.0f}%", transform=ax.transAxes,
             ha="center", va="center", color="black", fontsize=22)
-    ax.set(xlim=(XMIN, 24), ylim=(0, 1), yticks=[])
+    ax.set(xlim=(XMIN, XMAX), ylim=(0, 1), yticks=[])
     ax.tick_params(length=6, width=1.4, bottom=ax is axes[-1])
     for sp in ax.spines.values():
         sp.set_visible(False)
 
-ticks = np.arange(0, 25, 3)
+ticks = np.arange(0, XMAX + 1, 3).astype(int)
 axes[-1].set(xticks=ticks, xticklabels=[f"{(12 + t) % 24:02d}:00" for t in ticks],
              xlabel="UTC time of day")
-fig.suptitle("Pilot04")
+fig.suptitle(args.title or f"{args.scoring.parents[2].name} {args.scoring.parents[1].name}")
 fig.tight_layout(rect=(0.075, 0, 0.88, 0.95), h_pad=1.6)
 out = args.out or args.scoring.parent / "hypnogram_full.png"
 fig.savefig(out, bbox_inches="tight")

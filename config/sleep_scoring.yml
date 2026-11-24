@@ -72,6 +72,8 @@ theta:
                                    # 4% of NREM vs 64% of non-NREM above it), so REM becomes "not NREM, not
                                    # moving, theta above NREM level". Recorded as th_thresh_source.
   concordant_convention: watson    # convention used for the buzcode-order concordant theta threshold
+  theta: [5, 10]                   # score_recording's theta_metric bands; must match concordant_convention
+  denom: [2, 16]
   report_conventions: [watson, shin, shin_mod]   # extra conventions to also report (theta_metric_<name>);
                                    # override per-call via score_recording's theta_conventions arg
   channel_peak_band:                # buzcode PickSWTHChannel band -- channel selection only, distinct

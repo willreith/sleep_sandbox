@@ -5,6 +5,9 @@ each (5 and 10). Running all three shows whether the pick depends on how the rec
 Per-shank best channels and their summary statistics are saved so a shank that finishes later can
 be compared against these on identical measures.
 
+With --epoch-dir (upstream SI binary clump folders, e.g. abcEphys02), input comes from load_clump_recordings
+and variant 'fit' is the config's basis.fit_chunk.
+
 Usage: python select_global_basis.py --variant A --scan-shank N [--stride 4] [--shanks 0 1 2 3]
        python select_global_basis.py --variant A --merge [--shanks 0 1 2 3]
        python select_global_basis.py --spec-unit K | --fit-basis [--variants A B1 B2]
@@ -26,7 +29,7 @@ import matplotlib.pyplot as plt
 import spikeinterface.full as si
 from diptest import diptest
 
-from sleep_sandbox.io import load_session_timeline, midday_chunks, load_input_recording
+from sleep_sandbox.io import load_session_timeline, midday_chunks, load_input_recording, load_clump_recordings
 from sleep_sandbox.analysis import (
     broadband_pc1, band_power,
     log_spectrogram, theta_ratio, smooth_norm, find_thresh, fit_pc1_basis, project_pc1, cohens_kappa,
@@ -38,14 +41,16 @@ load_dotenv(repo_root / ".env")
 parser = argparse.ArgumentParser()
 parser.add_argument("--lfp-dir", type=Path, default=Path(os.environ["PREPRO_LFP_DIR"]),
                     help="dir of per-shank LFP zarrs; its name (e.g. lfp_pp_with_cmr) is the file prefix")
+parser.add_argument("--epoch-dir", type=Path, default=None,
+                    help="upstream clump-folder epoch dir (name = start time); replaces --lfp-dir/--csv")
 parser.add_argument("--probe", default="ProbeB")
 parser.add_argument("--shanks", type=int, nargs="+", default=[0, 1, 2])
 parser.add_argument("--csv", type=Path, default=None, help="ephys-paths CSV (default: derived from --probe)")
-parser.add_argument("--variant", choices=["A", "B1", "B2"])
+parser.add_argument("--variant", choices=["A", "B1", "B2", "fit"])
 parser.add_argument("--scan-shank", type=int, default=None,
                     help="scan one shank of --shanks, candidates counted within the shank")
 parser.add_argument("--merge", action="store_true", help="combine the per-shank scans into the variant summary")
-parser.add_argument("--variants", nargs="+", choices=["A", "B1", "B2"], default=["A", "B1", "B2"],
+parser.add_argument("--variants", nargs="+", choices=["A", "B1", "B2", "fit"], default=["A", "B1", "B2"],
                     help="summaries whose picks --spec-unit/--fit-basis use")
 parser.add_argument("--fit-basis", action="store_true",
                     help="skip the scan; fit PC1 bases on the channels in the --variants summaries and evaluate them")
@@ -61,13 +66,14 @@ parser.add_argument("--a-windows-per-chunk", type=int, default=6, help="variant 
 parser.add_argument("--a-window-min", type=float, default=15, help="variant A window length, minutes")
 parser.add_argument("--a-spacing-h", type=float, default=4, help="variant A window spacing, hours")
 parser.add_argument("--out-base", type=Path, default=None)
+parser.add_argument("--config", type=Path, default=repo_root / "config/sleep_scoring.yml")
 args = parser.parse_args()
 if not args.fit_basis and args.spec_unit is None and (args.variant is None or (args.scan_shank is None) == (not args.merge)):
     parser.error("give --variant with exactly one of --scan-shank/--merge, or --fit-basis, or --spec-unit")
 
 out_base = args.out_base or repo_root / "data" / "derivatives" / args.experiment
 csv_path = args.csv or args.lfp_dir.parent / f"{args.experiment}_{args.probe[-1].upper()}_ephys_paths.csv"
-B_CHUNK = {"B1": args.b1_chunk, "B2": args.b2_chunk}
+src_name = (args.epoch_dir or args.lfp_dir).name
 # Upstream names differ by arm: lfp_pp_with_cmr_ProbeB_shank0.zarr (plus pp_rec_ProbeB_shank_3.zarr there)
 # vs lfp_pp_rec_ProbeB_shank_0.zarr in lfp_pp_no_cmr. Accept either separator, but only one match.
 def zarr_path(shank):
@@ -78,10 +84,13 @@ def zarr_path(shank):
     return hits[0]
 
 
-zarr_paths = [zarr_path(s) for s in args.shanks]
+zarr_paths = [] if args.epoch_dir else [zarr_path(s) for s in args.shanks]
 
-with open(repo_root / "config/sleep_scoring.yml") as f:
+with open(args.config) as f:
     cfg = yaml.safe_load(f)
+B_CHUNK = {"B1": args.b1_chunk, "B2": args.b2_chunk}
+if "basis" in cfg:
+    B_CHUNK["fit"] = cfg["basis"]["fit_chunk"]
 spec_cfg = cfg["spectrogram"]
 skw = dict(window_s=spec_cfg["window_s"], step_s=spec_cfg["step_s"], freq_min=spec_cfg["freq_min"],
            freq_max=spec_cfg["freq_max"], n_freq_bins=spec_cfg["n_freq_bins"])
@@ -117,9 +126,8 @@ def variant_windows(chunks, variant, fs, n_per_chunk=None, window_min=None, spac
 
 
 def _thresh(x, label):
-    return find_thresh(x, thresh_cfg["method"], cfg["bimodal_threshold"]["startbins"],
-                       cfg["bimodal_threshold"]["maxbins"], thresh_cfg["kde_grid_n"],
-                       thresh_cfg["min_prominence_frac"], label=label)
+    return find_thresh(x, thresh_cfg["method"], grid_n=thresh_cfg["kde_grid_n"],
+                       min_prominence_frac=thresh_cfg["min_prominence_frac"], label=label)
 
 
 def channel_stats(rec, ch, fs):
@@ -151,12 +159,22 @@ def channel_stats(rec, ch, fs):
     return stats, {"pc1": pc1, "sw_metric": sw}, times
 
 
+def theta_bump(spec, freqs, mask):
+    """Max 5-10 Hz residual of log10 mean power (bins in mask) over a log-log line fitted on 1-50 Hz
+    excluding 4-12 Hz -- theta_prominence_scan.py's prominence, so a channel cannot score by lacking delta."""
+    yv = np.log10(spec[:, mask].mean(axis=1))
+    lf = np.log10(freqs)
+    fit = (freqs >= 1) & (freqs <= 50) & ~((freqs >= 4) & (freqs <= 12))
+    res = yv - np.polyval(np.polyfit(lf[fit], yv[fit], 1), lf)
+    return float(res[(freqs >= 5) & (freqs <= 10)].max())
+
+
 def theta_series(rec, ch, fs):
     """(series, thresh) for the peakTH-selected channel: the raw ratio and the smoothed/[0,1]
     theta_metric that classify() thresholds, on the concordant convention."""
     trace = rec.get_traces(channel_ids=[rec.channel_ids[ch]]).squeeze()
     spec, freqs, _ = log_spectrogram(trace, fs, **skw)
-    ratio = theta_ratio(spec, freqs, cfg["theta"]["concordant_convention"])
+    ratio = theta_ratio(spec, freqs, {k: tuple(cfg["theta"][k]) for k in ("theta", "denom")})
     tm = smooth_norm(ratio, step_s=skw["step_s"], win_s=cfg["smoothing"]["window_s"])
     return {"theta_ratio": ratio, "theta_metric": tm}, _thresh(tm, f"theta:ch{ch}")
 
@@ -165,13 +183,13 @@ def theta_series(rec, ch, fs):
 # One basis per variant per shank's dip-best channel, each projected onto the gap-free evaluation
 # chunks and compared with a refit on that chunk -- the per-chunk behaviour a global basis replaces.
 EVAL_CHUNKS = args.eval_chunks or sorted({1, args.b1_chunk, args.b2_chunk})
-IN_SAMPLE = {("B1", args.b1_chunk), ("B2", args.b2_chunk)}   # these cells must equal the refit exactly
+IN_SAMPLE = set(B_CHUNK.items())   # these cells must equal the refit exactly
 
 
 # B1's fit window is exactly chunk 5 and B2's is chunk 10, so keying the cache by source rather
 # than by variant leaves 12 distinct spectrograms (4 sources x 3 channels) instead of 18.
 SPEC_SOURCES = ["A"] + [f"chunk{c}" for c in EVAL_CHUNKS]
-BASIS_SOURCE = {"A": "A", "B1": f"chunk{args.b1_chunk}", "B2": f"chunk{args.b2_chunk}"}
+BASIS_SOURCE = {"A": "A", **{v: f"chunk{c}" for v, c in B_CHUNK.items()}}
 
 
 def picked_channels(sel_dir, variants):
@@ -319,13 +337,17 @@ def fit_bases(rec, chunks, sel_dir, variants):
 
 
 # --- run --------------------------------------------------------------------
-rec_start, _ = load_session_timeline(csv_path)
-rec = load_input_recording(zarr_paths)
+if args.epoch_dir:
+    rec_start = pd.Timestamp(args.epoch_dir.name)   # nominal fs from here on; gaps ignored
+    rec, _ = load_clump_recordings(args.epoch_dir, args.probe, cfg["preprocessing"])
+else:
+    rec_start, _ = load_session_timeline(csv_path)
+    rec = load_input_recording(zarr_paths)
 fs = rec.get_sampling_frequency()
 chunks = midday_chunks(rec_start, rec.get_num_frames(), fs)
 groups = np.asarray(rec.get_property("group"))
 
-out_dir = (out_base / args.lfp_dir.name / f"{args.probe}_shanks{''.join(map(str, args.shanks))}"
+out_dir = (out_base / src_name / f"{args.probe}_shanks{''.join(map(str, args.shanks))}"
            / "channel_selection")
 out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -348,12 +370,16 @@ total_h = sum(b - a for a, b in windows) / fs / 3600
 if args.scan_shank is not None:
     sh = args.scan_shank
     offset = int(np.flatnonzero(groups == sh)[0])   # aggregate index of the shank's first channel
-    srec = load_input_recording([zarr_path(sh)])
+    if args.epoch_dir:
+        srec = rec.select_channels(rec.channel_ids[groups == sh])
+        pos = srec.get_channel_locations()
+    else:
+        srec = load_input_recording([zarr_path(sh)])
+        # device_channel_indices are 0..n-1 in every file, so contact i is channel i
+        pos = np.array(json.loads((zarr_path(sh) / ".zattrs").read_text())
+                       ["probegroup"]["probes"][0]["contact_positions"])
     parts = [srec.frame_slice(start_frame=a, end_frame=b) for a, b in windows]
     vrec = parts[0] if len(parts) == 1 else si.concatenate_recordings(parts)
-    # device_channel_indices are 0..n-1 in every file, so contact i is channel i
-    pos = np.array(json.loads((zarr_path(sh) / ".zattrs").read_text())
-                   ["probegroup"]["probes"][0]["contact_positions"])
     n = srec.get_num_channels()
     cand = np.arange(0, n, args.stride)
     print(f"variant {args.variant}: {len(windows)} window(s), {total_h:.2f} h; shank {sh}, {n} ch, "
@@ -361,8 +387,15 @@ if args.scan_shank is not None:
 
     # Same statistics as select_channel_by_dip and select_theta_channel_peak, from one spectrogram per
     # candidate instead of two, keeping the PC1 variance explained and loading peak those discard.
-    dip, var_exp, load_peak_hz, peak_th = (np.full(n, np.nan) for _ in range(4))
-    traces = vrec.get_traces(channel_ids=vrec.channel_ids[cand])
+    dip, var_exp, load_peak_hz, peak_th, bump = (np.full(n, np.nan) for _ in range(5))
+    specs = {}   # kept for the theta bump, which needs the shank's non-NREM bins (known only after the loop)
+    # Read in 1 h blocks: one full-length read of a filtered (float32 -> float64 inside sosfiltfilt) wide
+    # shank would hold several copies of 24 h x all candidates at once.
+    traces = np.empty((vrec.get_num_frames(), len(cand)), dtype=vrec.get_dtype())
+    block = int(3600 * fs)
+    for a in range(0, len(traces), block):
+        traces[a:a + block] = vrec.get_traces(start_frame=a, end_frame=min(a + block, len(traces)),
+                                              channel_ids=vrec.channel_ids[cand])
     for j, ci in enumerate(cand):
         pc1, loading, spec, freqs, _ = broadband_pc1(traces[:, j], fs, pc=pc_index, orientation_freq_hz=orient, **skw)
         dip[ci] = diptest(pc1[~np.isnan(pc1)])[0]
@@ -370,6 +403,7 @@ if args.scan_shank is not None:
         load_peak_hz[ci] = freqs[np.argmax(loading)]
         peak_th[ci] = (band_power(spec, freqs, tuple(peak_band["theta"])).mean()
                        / band_power(spec, freqs, tuple(peak_band["denom"])).mean())
+        specs[ci] = spec.astype(np.float32)
         print(f"  ch{ci}: dip {dip[ci]:.4f}, PC1 var {var_exp[ci]:.3f}, peakTH {peak_th[ci]:.3f}", flush=True)
     del traces
 
@@ -377,16 +411,26 @@ if args.scan_shank is not None:
     print(f"shank {sh}: best-by-dip ch{best} (y {pos[best, 1]:.0f} um), best-by-peakTH ch{th_local} "
           f"(y {pos[th_local, 1]:.0f} um); stats...", flush=True)
     s, ser, times = channel_stats(vrec, best, fs)
+    # non-NREM = this shank's own slow-wave pick below its threshold (no EMG here, so wake and REM together)
+    non_nrem = ser["sw_metric"] < s["sw_thresh"]
+    for ci, spec in specs.items():
+        bump[ci] = theta_bump(spec, freqs, non_nrem)
+    del specs
+    bump_local = int(np.nanargmax(bump))
+    print(f"shank {sh}: best-by-theta-bump ch{bump_local} (y {pos[bump_local, 1]:.0f} um, "
+          f"{bump[bump_local]:.3f} log10 over 1/f, {non_nrem.sum()} non-NREM bins)", flush=True)
     tser, th_thresh = theta_series(vrec, th_local, fs)
-    s.update({"channel": offset + best, "channel_id": int(srec.channel_ids[best]), "y_um": float(pos[best, 1]),
+    s.update({"channel": offset + best, "channel_id": srec.channel_ids[best].item(), "y_um": float(pos[best, 1]),
               "stride": args.stride, "n_candidates": int(len(cand)),
               "peak_theta_best_channel": offset + th_local, "peak_theta_best_y_um": float(pos[th_local, 1]),
-              "th_thresh": float(th_thresh)})
+              "th_thresh": float(th_thresh),
+              "theta_bump_best_channel": offset + bump_local, "theta_bump_best_y_um": float(pos[bump_local, 1]),
+              "theta_bump": float(bump[bump_local]), "n_non_nrem_bins": int(non_nrem.sum())})
     (out_dir / f"{args.variant}_shank{sh}.json").write_text(json.dumps(s, indent=2))
     np.savez(out_dir / f"{args.variant}_shank{sh}_curves.npz", channel_idx=offset + np.arange(n),
              channel_ids=np.asarray(srec.channel_ids), x_um=pos[:, 0], y_um=pos[:, 1], candidate_idx=offset + cand,
              dip_stats=dip, pc1_var_explained=var_exp, loading_peak_hz=load_peak_hz, peak_stats=peak_th,
-             times=times, **ser, **tser)
+             theta_bump=bump, times=times, **ser, **tser)
     print(f"wrote {out_dir}/{args.variant}_shank{sh}*", flush=True)
     raise SystemExit
 
@@ -396,17 +440,21 @@ curves = {sh: dict(np.load(out_dir / f"{args.variant}_shank{sh}_curves.npz")) fo
 # args.shanks order is the aggregate's channel order, so concatenating gives aggregate-indexed arrays
 cat = {k: np.concatenate([curves[sh][k] for sh in args.shanks])
        for k in ("channel_idx", "channel_ids", "x_um", "y_um", "candidate_idx", "dip_stats", "pc1_var_explained",
-                 "loading_peak_hz", "peak_stats")}
+                 "loading_peak_hz", "peak_stats", "theta_bump")}
 sw_best, th_best = int(np.nanargmax(cat["dip_stats"])), int(np.nanargmax(cat["peak_stats"]))
+bump_best = int(np.nanargmax(cat["theta_bump"]))
 
 summary = {
     "variant": args.variant, "stride": per_shank[args.shanks[0]]["stride"], "probe": args.probe,
-    "shanks": args.shanks, "zarr_paths": [str(p) for p in zarr_paths], "rec_start": str(rec_start),
+    "shanks": args.shanks, "zarr_paths": [str(p) for p in zarr_paths],
+    "epoch_dir": str(args.epoch_dir) if args.epoch_dir else None, "rec_start": str(rec_start),
     "n_windows": len(windows), "total_hours": total_h,
     "n_channels": int(rec.get_num_channels()), "n_candidates": int(len(cat["candidate_idx"])),
     "sw_channel": sw_best, "theta_channel": th_best,
     "sw_channel_shank": int(groups[sw_best]), "theta_channel_shank": int(groups[th_best]),
-    "sw_channel_id": int(cat["channel_ids"][sw_best]), "theta_channel_id": int(cat["channel_ids"][th_best]),
+    "sw_channel_id": cat["channel_ids"][sw_best].item(), "theta_channel_id": cat["channel_ids"][th_best].item(),
+    "theta_channel_bump": bump_best, "theta_channel_bump_shank": int(groups[bump_best]),
+    "theta_channel_bump_id": cat["channel_ids"][bump_best].item(),
     "per_shank": per_shank,
 }
 (out_dir / f"{args.variant}_summary.json").write_text(json.dumps(summary, indent=2))
@@ -415,8 +463,9 @@ np.savez(out_dir / f"{args.variant}_curves.npz", groups=groups, windows=np.array
 # Depth profiles: where along each shank the slow-wave PC1 is most bimodal (the pick), where PC1 explains
 # the most variance, and where the theta ratio peaks.
 stats = [("dip_stats", "Hartigan dip (PC1)"), ("pc1_var_explained", "PC1 variance explained"),
-         ("loading_peak_hz", "PC1 loading peak (Hz)"), ("peak_stats", "peakTH theta ratio")]
-fig, ax = plt.subplots(len(stats), len(args.shanks), figsize=(3.6 * len(args.shanks), 12), dpi=150,
+         ("loading_peak_hz", "PC1 loading peak (Hz)"), ("peak_stats", "peakTH theta ratio"),
+         ("theta_bump", "theta bump over 1/f, non-NREM (log10)")]
+fig, ax = plt.subplots(len(stats), len(args.shanks), figsize=(3.6 * len(args.shanks), 15), dpi=150,
                        sharey=True, squeeze=False)
 for j, sh in enumerate(args.shanks):
     c = curves[sh]
@@ -424,7 +473,8 @@ for j, sh in enumerate(args.shanks):
     idx = idx[np.argsort(c["y_um"][idx], kind="stable")]   # channel order does not follow depth
     marks = [(int(np.nanargmax(c["dip_stats"])), "r", "--", "max dip (pick)"),
              (int(np.nanargmax(c["pc1_var_explained"])), "orange", ":", "max PC1 var"),
-             (int(np.nanargmax(c["peak_stats"])), "b", "--", "max peakTH (pick)")]
+             (int(np.nanargmax(c["peak_stats"])), "b", "--", "max peakTH (pick)"),
+             (int(np.nanargmax(c["theta_bump"])), "g", "-.", "max theta bump")]
     for i, (key, name) in enumerate(stats):
         a = ax[i][j]
         a.plot(c[key][idx], c["y_um"][idx], "o-", lw=0.8, ms=2.5, color="k")
@@ -435,7 +485,7 @@ for j, sh in enumerate(args.shanks):
     ax[0][j].legend(fontsize=6)
 for i in range(len(stats)):
     ax[i][0].set_ylabel("contact y (um)")
-fig.suptitle(f"{args.probe} {args.lfp_dir.name} - variant {args.variant} ({total_h:.1f} h, stride {summary['stride']})")
+fig.suptitle(f"{args.probe} {src_name} - variant {args.variant} ({total_h:.1f} h, stride {summary['stride']})")
 fig.tight_layout()
 fig.savefig(out_dir / f"{args.variant}_depth_profiles.png")
 

@@ -6,10 +6,9 @@ build-backend = "setuptools.build_meta"
 name = "sleep_sandbox"
 version = "0.1.0"
 description = "Sandbox for neuropixels sleep stage preprocessing and analysis"
-requires-python = ">=3.10"
+requires-python = ">=3.11"   # spikeinterface 0.106 requires 3.11
 
 dependencies = [
-    "spikewrap",          # brings spikeinterface with it
     "numpy",
     "scipy",
     "matplotlib",
@@ -22,7 +21,7 @@ dependencies = [
     "kilosort",
     "streamlit",          # interactive ripple-explorer GUI
     "diptest",            # Hartigan's dip test for channel bimodality selection
-    "spikeinterface>=0.103.2",
+    "spikeinterface>=0.106.0",   # reads the upstream abcEphys02 binary folders (written by 0.106)
     "wavpack-numcodecs>=0.2.3",
     "seaborn>=0.13.2",
 ]

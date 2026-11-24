@@ -1,0 +1,72 @@
+# Sleep-scoring parameters for abcEphys02 (from foragingABC_analysis/data/tmp/watson-config-default.yml,
+# plus preprocessing and basis). Decisions and differences from Pilot04: docs/local_abcEphys02_processing.md.
+
+# Input preprocessing, applied lazily on load to the upstream 0.25-600 Hz, 1250 Hz clump folders
+preprocessing:
+  left_column_only: true           # keep the leftmost contact column of each shank only
+  exclude_channels:                # channel ids dropped on load
+    - AmplifierData352             # shank 2, y 2810 um: exactly 0 at frames 1e8/2e8/3e8; would make every EMG window NaN
+    - AmplifierData298             # shank 3, y 2765 um: power <5 Hz ~30x below neighbours in both states; won peakTH by its suppressed denominator
+  lfp_lowpass_hz: 300.0            # slow-wave and theta metrics (scoring uses 1-100 Hz only)
+  emg_highpass_hz: 300.0           # EMG proxy; upstream 600 Hz corner makes this 300-600 Hz
+  filter_order: 5                  # Butterworth, zero-phase (SpikeInterface defaults)
+  margin_ms: 5.0
+
+# Channel selection
+channel_selection:
+  stride: 2                        # scan every Nth channel (dip-test / peakTH channel pick); the scan script takes --stride, keep in sync
+  manual_slow_wave_channel: null   # override the dip-test slow-wave channel; null = automatic
+
+# PC1 basis: fitted once, projected onto every chunk
+basis:
+  fit_chunk: 1                     # midday_chunks index; chunk01 is the first full 24 h
+  mode: global                     # loading, mu and sd all fixed from fit_chunk
+
+# Slow wave scoring
+spectrogram:                       # shared STFT front-end (log_spectrogram)
+  window_s: 10.0                   # Hann window
+  step_s: 1.0                      # hop; also the metric bin width downstream
+  freq_min: 1.0
+  freq_max: 100.0
+  n_freq_bins: 100                 # log-spaced grid between freq_min and freq_max
+
+slow_wave:                         # broadband PC1 (steps 1-4, Watson et al.)
+  pc_index: 1                      # which principal component to use as the slow-wave score
+  orientation_freq_hz: 20.0        # sign-flip PC if the mean loading below this freq is negative
+
+# Theta parameters
+theta:
+  theta: [5, 10]                   # Watson et al. 2016
+  denom: [2, 16]
+  channel_peak_band:               # peakTH channel pick (buzcode uses 2-20 Hz denominator)
+    theta: [5, 10]
+    denom: [2, 16]
+  movement_conditioned: true       # theta trough taken on ~nrem & ~mov, not buzcode's fallback from ~mov. See docs/sleep_classification_algorithm.md, "Thresholding".
+  fallback_all_bins: true          # if the ~nrem & ~mov trough is NaN, take it on all valid bins; recorded as th_thresh_source.
+
+# EMG parameters
+emg:                               # intracranial EMG proxy (cross-shank high-frequency coherence)
+  n_pairs: 50                      # random channel pairs, spread round-robin across qualifying shank combos
+  min_shank_dist: 2                # minimum shank separation between paired channels
+  window_s: 1.0                    # non-overlapping window for the Pearson r score
+  seed: 0
+
+# Missing data handling
+missing_data:
+  gap_margin_s: 45                 # nodata extends this far beyond each zero-power spectrogram bin (upstream filter ringing at zero-fill edges)
+
+# Smoothing
+smoothing:
+  window_s: 15.0                   # centred moving average applied before [0,1]-normalising a metric
+
+# Thresholding
+threshold:                         # between-mode threshold: KDE trough only
+  method: kde
+  kde_grid_n: 512                  # evaluation grid for the KDE trough search
+  min_prominence_frac: 0.03        # a KDE peak must rise this fraction of peak density above its surroundings to count as a mode; below two modes -> NaN
+
+# State classification
+duration_criteria:                 # Watson et al. 2016 supplementary period definitions
+  merge_shorter_than_s: 2          # runs no longer than this take the preceding state (de-flicker)
+  min_state_s: 20                  # minimum NREM/REM packet; shorter runs fall to wake
+  microarousal_max_s: 40           # MA: wake run shorter than this, flanked by NREM on both sides
