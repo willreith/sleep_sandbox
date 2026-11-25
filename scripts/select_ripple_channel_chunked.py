@@ -14,6 +14,9 @@ depth profile, so each arm gets its own selection under ripples/{reference}/chan
 
 Requires run_scoring_chunked.py to have run for every chunk: the NREM bins come from its
 scoring/{chunk}/result.npz (times_abs, nrem; nrem already excludes nodata).
+
+--epoch-dir (upstream clump folders, e.g. abcEphys02) replaces --lfp-dir: input from load_clump_recordings
+with --config's 'preprocessing' section.
 """
 
 import json
@@ -24,24 +27,28 @@ import numpy as np
 import yaml
 import spikeinterface.preprocessing as spre
 
-from sleep_sandbox.io import load_input_recording
+from sleep_sandbox.io import load_input_recording, load_clump_recordings
 from sleep_sandbox.ripple import compute_psd, shank_index, channel_scores, select_channels
 from plot_ripple_channel import METHODS, make_figures
 
 repo_root = Path(__file__).resolve().parent.parent
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--lfp-dir", type=Path, required=True, help="dir of per-shank LFP zarrs")
+parser.add_argument("--lfp-dir", type=Path, default=None, help="dir of per-shank LFP zarrs")
+parser.add_argument("--epoch-dir", type=Path, default=None, help="upstream clump-folder epoch dir; replaces --lfp-dir")
 parser.add_argument("--reference", required=True, choices=["none", "cmr"])
-parser.add_argument("--csv", type=Path, required=True, help="ephys-paths CSV (recording start)")
+parser.add_argument("--csv", type=Path, default=None, help="ephys-paths CSV (unused here)")
 parser.add_argument("--experiment", default="abcEphysPilot04")
 parser.add_argument("--probe", default="ProbeB")
 parser.add_argument("--shanks", type=int, nargs="+", default=[0, 1, 2])
 parser.add_argument("--scoring", default="scoring", help="scoring dir name whose NREM masks are used")
 parser.add_argument("--out-base", type=Path, default=None)
+parser.add_argument("--config", type=Path, default=repo_root / "config/ripple.yml")
 args = parser.parse_args()
+if (args.lfp_dir is None) == (args.epoch_dir is None):
+    parser.error("give exactly one of --lfp-dir / --epoch-dir")
 
-with open(repo_root / "config/ripple.yml") as f:
+with open(args.config) as f:
     cfg = yaml.safe_load(f)
 cs = cfg["channel_selection"]
 passband, delta_band = cfg["band"]["passband"], cs["delta_band"]
@@ -50,8 +57,9 @@ seeds = cs["sweep"]["seeds"]
 assert cs["n_windows"] in sweep_n and cs["seed"] in seeds, \
     "production (n_windows, seed) must appear in the sweep so it is not recomputed"
 
+src_name = (args.epoch_dir or args.lfp_dir).name
 shank_tag = f"{args.probe}_shanks{''.join(map(str, args.shanks))}"
-base = (args.out_base or repo_root / "data" / "derivatives" / args.experiment) / args.lfp_dir.name / shank_tag
+base = (args.out_base or repo_root / "data" / "derivatives" / args.experiment) / src_name / shank_tag
 scoring_dir = base / args.scoring
 out_dir = base / "ripples" / args.reference / "channel_selection"
 out_dir.mkdir(parents=True, exist_ok=True)
@@ -65,21 +73,26 @@ def zarr_path(shank):
     return hits[0]
 
 
-zarr_paths = [zarr_path(s) for s in args.shanks]
-rec = load_input_recording(zarr_paths)
+if args.epoch_dir:
+    src_paths = [args.epoch_dir]
+    rec, _ = load_clump_recordings(args.epoch_dir, args.probe, cfg["preprocessing"])
+    locs = rec.get_channel_locations()
+else:
+    src_paths = [zarr_path(s) for s in args.shanks]
+    rec = load_input_recording(src_paths)
+    # SI 0.103.2 does not restore the probe from these files; contact i of each file is its channel i.
+    locs = np.concatenate([np.array(json.loads((p / ".zattrs").read_text())
+                                    ["probegroup"]["probes"][0]["contact_positions"]) for p in src_paths])
 if args.reference == "cmr":
     group = rec.get_property("group")
     rec = spre.common_reference(rec, reference="global", operator="median",
                                 groups=[list(rec.channel_ids[group == g]) for g in np.unique(group)])
-# SI 0.103.2 does not restore the probe from these files; contact i of each file is its channel i.
-locs = np.concatenate([np.array(json.loads((p / ".zattrs").read_text())
-                                ["probegroup"]["probes"][0]["contact_positions"]) for p in zarr_paths])
 assert len(locs) == rec.get_num_channels()
 fs = rec.get_sampling_frequency()
 n_samples = rec.get_num_frames()
 shank = shank_index(locs)
 shanks = np.unique(shank)
-print(f"=== {args.probe} {args.lfp_dir.name} reference={args.reference} ===", flush=True)
+print(f"=== {args.probe} {src_name} reference={args.reference} ===", flush=True)
 print(f"{rec.get_num_channels()} ch on {len(shanks)} shanks, {n_samples / fs / 3600:.2f} h", flush=True)
 
 # --- NREM bins from every chunk, on absolute recording time ---
@@ -157,7 +170,7 @@ for method in METHODS:
 with open(out_dir / "channel_selection.yml", "w") as f:
     yaml.safe_dump({
         "ripple_config": cfg,
-        "sources": {"lfp": [str(p) for p in zarr_paths], "reference": args.reference,
+        "sources": {"lfp": [str(p) for p in src_paths], "reference": args.reference,
                     "scoring": str(scoring_dir), "chunks": [r.parent.name for r in results]},
         "method": cs["method"],
         "selected": {int(s): {"channel": int(ch), "depth_um": float(locs[ch, 1]),

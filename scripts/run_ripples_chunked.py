@@ -21,6 +21,9 @@ Output: {base}/ripples/{reference}/events/{run_id}/{chunk label}/events.{npz,yml
 events/{run_id}/run.yml (the run's parameters; identical from every chunk, written atomically
 because the array tasks run concurrently). start/end/peak are absolute recording frames and
 *_s absolute recording seconds, the same clock as the scoring result's times_abs.
+
+--epoch-dir (upstream clump folders, e.g. abcEphys02) replaces --lfp-dir and --csv: input from
+load_clump_recordings with --config's 'preprocessing' section, recording start from the dir name at nominal fs.
 """
 
 import os
@@ -32,10 +35,11 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import yaml
 import spikeinterface.preprocessing as spre
 
-from sleep_sandbox.io import load_session_timeline, midday_chunks, load_input_recording
+from sleep_sandbox.io import load_session_timeline, midday_chunks, load_input_recording, load_clump_recordings
 from sleep_sandbox.ripple import (neighbour_channels, bandpass_envelope, zscore_envelope,
                                   epoch_mask_to_samples, detect_events, count_corroborating,
                                   event_spectral_stats)
@@ -44,28 +48,34 @@ repo_root = Path(__file__).resolve().parent.parent
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--chunk", type=int, required=True, help="midday_chunks index")
-parser.add_argument("--lfp-dir", type=Path, required=True, help="dir of per-shank LFP zarrs")
+parser.add_argument("--lfp-dir", type=Path, default=None, help="dir of per-shank LFP zarrs")
+parser.add_argument("--epoch-dir", type=Path, default=None,
+                    help="upstream clump-folder epoch dir (name = start time); replaces --lfp-dir/--csv")
 parser.add_argument("--reference", required=True, choices=["none", "cmr"])
-parser.add_argument("--csv", type=Path, required=True, help="ephys-paths CSV (recording start)")
+parser.add_argument("--csv", type=Path, default=None, help="ephys-paths CSV (recording start; with --lfp-dir)")
 parser.add_argument("--experiment", default="abcEphysPilot04")
 parser.add_argument("--probe", default="ProbeB")
 parser.add_argument("--shanks", type=int, nargs="+", default=[0, 1, 2])
 parser.add_argument("--scoring", default="scoring", help="scoring dir name whose NREM masks are used")
 parser.add_argument("--merge-s", type=float, nargs="+", default=None,
-                    help="min_inter_event_s values to detect with (default: config/ripple.yml's)")
+                    help="min_inter_event_s values to detect with (default: --config's)")
 parser.add_argument("--pad-s", type=float, default=10.0, help="context filtered either side of the chunk")
 parser.add_argument("--out-base", type=Path, default=None)
+parser.add_argument("--config", type=Path, default=repo_root / "config/ripple.yml")
 args = parser.parse_args()
+if (args.lfp_dir is None) == (args.epoch_dir is None):
+    parser.error("give exactly one of --lfp-dir / --epoch-dir")
 
-with open(repo_root / "config/ripple.yml") as f:
+with open(args.config) as f:
     cfg = yaml.safe_load(f)
 passband, order = cfg["band"]["passband"], cfg["band"]["order"]
 det, nbc, cs, spec = cfg["detection"], cfg["neighbours"], cfg["channel_selection"], cfg["spectrum"]
 pool = cfg["baseline"]["pool"]
 merges = args.merge_s if args.merge_s is not None else [det["min_inter_event_s"]]
 
+src_name = (args.epoch_dir or args.lfp_dir).name
 shank_tag = f"{args.probe}_shanks{''.join(map(str, args.shanks))}"
-base = (args.out_base or repo_root / "data" / "derivatives" / args.experiment) / args.lfp_dir.name / shank_tag
+base = (args.out_base or repo_root / "data" / "derivatives" / args.experiment) / src_name / shank_tag
 scoring_dir = base / args.scoring
 sel_path = base / "ripples" / args.reference / "channel_selection" / "channel_selection.yml"
 events_root = base / "ripples" / args.reference / "events"
@@ -87,23 +97,29 @@ def zarr_path(shank):
     return hits[0]
 
 
-zarr_paths = [zarr_path(s) for s in args.shanks]
-rec = load_input_recording(zarr_paths)
+if args.epoch_dir:
+    src_paths = [args.epoch_dir]
+    rec, _ = load_clump_recordings(args.epoch_dir, args.probe, cfg["preprocessing"])
+    locs = rec.get_channel_locations()
+    rec_start = pd.Timestamp(args.epoch_dir.name)   # nominal fs from here on; gaps ignored (as scoring)
+else:
+    src_paths = [zarr_path(s) for s in args.shanks]
+    rec = load_input_recording(src_paths)
+    # SI 0.103.2 does not restore the probe from these files; contact i of each file is its channel i.
+    locs = np.concatenate([np.array(json.loads((p / ".zattrs").read_text())
+                                    ["probegroup"]["probes"][0]["contact_positions"]) for p in src_paths])
+    rec_start, _ = load_session_timeline(args.csv)
 if args.reference == "cmr":
     group = rec.get_property("group")
     rec = spre.common_reference(rec, reference="global", operator="median",
                                 groups=[list(rec.channel_ids[group == g]) for g in np.unique(group)])
-# SI 0.103.2 does not restore the probe from these files; contact i of each file is its channel i.
-locs = np.concatenate([np.array(json.loads((p / ".zattrs").read_text())
-                                ["probegroup"]["probes"][0]["contact_positions"]) for p in zarr_paths])
 fs = rec.get_sampling_frequency()
 
-rec_start, _ = load_session_timeline(args.csv)
 c = midday_chunks(rec_start, rec.get_num_frames(), fs)[args.chunk]
 pad = int(args.pad_s * fs)
 a0, a1 = max(0, c["start_frame"] - pad), min(rec.get_num_frames(), c["end_frame"] + pad)
 n_samples = a1 - a0
-print(f"=== {args.probe} {args.lfp_dir.name} reference={args.reference} {c['label']} ===", flush=True)
+print(f"=== {args.probe} {src_name} reference={args.reference} {c['label']} ===", flush=True)
 print(f"{c['t_start']} -> {c['t_end']}, frames {a0}-{a1} ({n_samples / fs / 3600:.2f} h with padding); "
       "channels from selection: " + ", ".join(f"shank {s}: ch {ch}" for s, ch in sorted(selected.items())),
       flush=True)
@@ -218,7 +234,7 @@ for s in sorted(selected):
 for m in merges:
     run_params = {
         "experiment": args.experiment,
-        "lfp": args.lfp_dir.name,
+        "lfp": src_name,
         "probe": args.probe,
         "shanks": args.shanks,
         "reference": args.reference,
@@ -274,7 +290,7 @@ for m in merges:
             "fs": float(fs),
             "run_params": run_params,
             "ripple_config": cfg,
-            "sources": {"lfp": [str(p) for p in zarr_paths], "states": str(states_path),
+            "sources": {"lfp": [str(p) for p in src_paths], "states": str(states_path),
                         "channel_selection": str(sel_path)},
             "per_shank": per_shank[m],
             "cross_shank_coincidence": coincidence,
