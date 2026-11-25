@@ -10,7 +10,7 @@ preprocessing:
   lfp_lowpass_hz: 300.0            # slow-wave and theta metrics (scoring uses 1-100 Hz only)
   emg_highpass_hz: 300.0           # EMG proxy; upstream 600 Hz corner makes this 300-600 Hz
   filter_order: 5                  # Butterworth, zero-phase (SpikeInterface defaults)
-  margin_ms: 5.0
+  margin_ms: 100.0                 # SI edge margin; >= 5 x the 300 Hz EMG high-pass period (16.7 ms), as Pilot04 EMG
 
 # Channel selection
 channel_selection:
