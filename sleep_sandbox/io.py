@@ -192,7 +192,8 @@ def load_input_recording(zarr_paths):
 
 def load_clump_recordings(epoch_dir, probe, pp_cfg):
     """(lfp, emg) from upstream per-clump SI binary folders (one shank each, 'group' = shank), filtered per
-    config 'preprocessing'. Filters output float32 so the small 300-600 Hz EMG is not re-quantised to int16."""
+    config 'preprocessing' (lfp_lowpass_hz null = LFP as stored, int16). Filters output float32 so the small
+    300-600 Hz EMG is not re-quantised to int16."""
     recs = []
     for d in sorted(Path(epoch_dir).glob(f"*_{probe}_clump*"), key=lambda p: int(_CLUMP_RE.search(p.name).group(1))):
         rec = si.load(d)
@@ -202,10 +203,13 @@ def load_clump_recordings(epoch_dir, probe, pp_cfg):
         recs.append(rec)
     rec = si.aggregate_channels(recs).remove_channels(pp_cfg["exclude_channels"])
     filt = dict(filter_order=pp_cfg["filter_order"], margin_ms=pp_cfg["margin_ms"], dtype="float32")
-    # SI's filter() (0.106) rejects btype='lowpass', so pass the same Butterworth design as coefficients.
-    lowpass_sos = signal.iirfilter(pp_cfg["filter_order"], pp_cfg["lfp_lowpass_hz"], fs=rec.get_sampling_frequency(),
-                                   btype="lowpass", ftype="butter", output="sos")
-    lfp = spre.filter(rec, coeff=lowpass_sos, **filt)
+    if pp_cfg["lfp_lowpass_hz"] is None:
+        lfp = rec
+    else:
+        # SI's filter() (0.106) rejects btype='lowpass', so pass the same Butterworth design as coefficients.
+        lowpass_sos = signal.iirfilter(pp_cfg["filter_order"], pp_cfg["lfp_lowpass_hz"],
+                                       fs=rec.get_sampling_frequency(), btype="lowpass", ftype="butter", output="sos")
+        lfp = spre.filter(rec, coeff=lowpass_sos, **filt)
     emg = spre.highpass_filter(rec, freq_min=pp_cfg["emg_highpass_hz"], **filt)
     return lfp, emg
 
@@ -295,5 +299,39 @@ def align_bno055_to_lfp(data_dir, blocks=None, probe="ProbeB", fs_raw=30000,
             parts[name].append(blk[name])
         offset += n_eph / fs_raw
         n += len(c)
+    data = {name: np.concatenate(v, axis=0) for name, v in parts.items()}
+    return data, np.concatenate(t_parts), np.concatenate(valid_parts), np.array(block_edges)
+
+
+def align_bno055_arrow_to_lfp(data_dir, blocks, probe="ProbeB", fs_raw=30000, min_acc_calib=1):
+    """align_bno055_to_lfp for the Arrow-format raw data (abcEphys02 on): same outputs and data keys.
+
+    Samples whose BNO055 accelerometer calibration (Calibration bits 3-2) is below min_acc_calib are dropped
+    before anything else (not the system bits 7-6: they drop to 0 during movement), so block_edges index the kept samples and blocks with none kept are skipped.
+    The probe .arrow files are memory-mapped and only their first and last record batches are touched."""
+    import pyarrow as pa
+    import pyarrow.ipc as ipc
+    data_dir = Path(data_dir)
+    parts = {"Clock": [], "LinearAcceleration": [], "Quaternion": []}
+    t_parts, valid_parts, block_edges, offset, n = [], [], [], 0.0, 0
+    for b in blocks:
+        pr = ipc.open_file(pa.memory_map(str(data_dir / f"NeuropixelsV2_{probe}_{b}.arrow")))
+        last = pr.get_batch(pr.num_record_batches - 1)
+        start_c, end_c = pr.get_batch(0).column("Clock")[0].as_py(), last.column("Clock")[last.num_rows - 1].as_py()
+        # equal-size batches but the last; touching every batch costs ~0.15 s each on ceph (600 per file)
+        n_eph = (pr.num_record_batches - 1) * pr.get_batch(0).num_rows + last.num_rows
+        scale = (n_eph / fs_raw) / (end_c - start_c)
+        t = ipc.open_file(data_dir / f"NeuropixelsV2_Bno055_{b}.arrow").read_all()
+        keep = ((t["Calibration"].to_numpy() >> 2) & 3) >= min_acc_calib
+        if keep.any():
+            c = t["Clock"].to_numpy()[keep].astype(np.float64)
+            block_edges.append(n)
+            t_parts.append(offset + (c - start_c) * scale)
+            valid_parts.append((c >= start_c) & (c <= end_c))
+            parts["Clock"].append(c[:, None])
+            parts["LinearAcceleration"].append(np.stack([t[f"Acceleration_{a}"].to_numpy()[keep] for a in "XYZ"], 1))
+            parts["Quaternion"].append(np.stack([t[f"Quaternion_{a}"].to_numpy()[keep] for a in "WXYZ"], 1))
+            n += len(c)
+        offset += n_eph / fs_raw
     data = {name: np.concatenate(v, axis=0) for name, v in parts.items()}
     return data, np.concatenate(t_parts), np.concatenate(valid_parts), np.array(block_edges)
