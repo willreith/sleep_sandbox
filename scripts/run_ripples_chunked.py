@@ -24,9 +24,14 @@ because the array tasks run concurrently). start/end/peak are absolute recording
 
 --epoch-dir (upstream clump folders, e.g. abcEphys02) replaces --lfp-dir and --csv: input from
 load_clump_recordings with --config's 'preprocessing' section, recording start from the dir name at nominal fs.
+
+--all-channels --shank S detects on every channel of shank S instead of the selected ones (no channel selection
+needed), each corroborated by its own neighbours. Output: ripples/{reference}/events_all/{run_id}/{chunk label}/
+shank{S}.{npz,yml}, the same event fields as events.npz; the shanks of one configuration share the run_id.
 """
 
 import os
+import sys
 import json
 import time
 import argparse
@@ -62,6 +67,8 @@ parser.add_argument("--merge-s", type=float, nargs="+", default=None,
 parser.add_argument("--pad-s", type=float, default=10.0, help="context filtered either side of the chunk")
 parser.add_argument("--out-base", type=Path, default=None)
 parser.add_argument("--config", type=Path, default=repo_root / "config/ripple.yml")
+parser.add_argument("--all-channels", action="store_true", help="detect on every channel of --shank")
+parser.add_argument("--shank", type=int, default=None, help="the shank (group) for --all-channels")
 args = parser.parse_args()
 if (args.lfp_dir is None) == (args.epoch_dir is None):
     parser.error("give exactly one of --lfp-dir / --epoch-dir")
@@ -80,13 +87,14 @@ scoring_dir = base / args.scoring
 sel_path = base / "ripples" / args.reference / "channel_selection" / "channel_selection.yml"
 events_root = base / "ripples" / args.reference / "events"
 
-with open(sel_path) as f:
-    sel = yaml.safe_load(f)
-# A selection built on another arm or another scoring run would put one run's channels in another's table.
-assert sel["sources"]["reference"] == args.reference and sel["sources"]["scoring"] == str(scoring_dir), \
-    f"{sel_path} was built for reference={sel['sources']['reference']}, scoring={sel['sources']['scoring']}"
-selected = {int(s): int(d["channel"]) for s, d in sel["selected"].items()}
-spikiness = {int(s): float(d["spikiness"]) for s, d in sel["selected"].items()}
+if not args.all_channels:
+    with open(sel_path) as f:
+        sel = yaml.safe_load(f)
+    # A selection built on another arm or another scoring run would put one run's channels in another's table.
+    assert sel["sources"]["reference"] == args.reference and sel["sources"]["scoring"] == str(scoring_dir), \
+        f"{sel_path} was built for reference={sel['sources']['reference']}, scoring={sel['sources']['scoring']}"
+    selected = {int(s): int(d["channel"]) for s, d in sel["selected"].items()}
+    spikiness = {int(s): float(d["spikiness"]) for s, d in sel["selected"].items()}
 
 
 def zarr_path(shank):
@@ -121,7 +129,8 @@ a0, a1 = max(0, c["start_frame"] - pad), min(rec.get_num_frames(), c["end_frame"
 n_samples = a1 - a0
 print(f"=== {args.probe} {src_name} reference={args.reference} {c['label']} ===", flush=True)
 print(f"{c['t_start']} -> {c['t_end']}, frames {a0}-{a1} ({n_samples / fs / 3600:.2f} h with padding); "
-      "channels from selection: " + ", ".join(f"shank {s}: ch {ch}" for s, ch in sorted(selected.items())),
+      + (f"all channels of shank {args.shank}" if args.all_channels else
+         "channels from selection: " + ", ".join(f"shank {s}: ch {ch}" for s, ch in sorted(selected.items()))),
       flush=True)
 
 # --- state masks from this chunk's scoring run, onto the padded slice's sample grid ---
@@ -141,8 +150,11 @@ print(f"NREM {nrem_s / 3600:.2f} h ({nrem_mask[in_chunk].mean():.1%} of the chun
       f"pool '{pool}' ({baseline_mask[in_chunk].mean():.1%})", flush=True)
 
 # --- traces: every channel we will need, read in time slabs (see run_ripples.py) ---
-shank_nb = {s: neighbour_channels(locs, selected[s]) for s in sorted(selected)}
-read_ch = sorted({ch for s in shank_nb for ch in (selected[s], *shank_nb[s].values())})
+if args.all_channels:
+    read_ch = [int(ch) for ch in np.flatnonzero(rec.get_property("group") == args.shank)]
+else:
+    shank_nb = {s: neighbour_channels(locs, selected[s]) for s in sorted(selected)}
+    read_ch = sorted({ch for s in shank_nb for ch in (selected[s], *shank_nb[s].values())})
 col = {ch: i for i, ch in enumerate(read_ch)}
 ids = [rec.channel_ids[ch] for ch in read_ch]
 slab = int(300 * fs)
@@ -182,6 +194,93 @@ def stats(ev, iei=True):
             out["iei_s_median"] = round(float(np.median(np.diff(ev["peak"]) / fs)), 3)
     return out
 
+
+if args.all_channels:
+    # Every channel is both a detection channel and a neighbour, so each envelope is computed once: its
+    # neighbour-criteria events (unrestricted, no merge window, as above) are kept, and corroboration is
+    # counted once every channel is done.
+    nbs = {ch: neighbour_channels(locs, ch) for ch in read_ch}
+    nb_events, cands = {}, {m: {} for m in merges}
+    t0 = time.time()
+    for i, ch in enumerate(read_ch):
+        z = envelope_z(ch)
+        nb_events[ch] = detect_events(z, fs, nbc["boundary_sd"], nbc["peak_sd"], nbc["min_duration_s"],
+                                      nbc["max_duration_s"])
+        wide = traces[:, col[ch]].astype(np.float64)
+        for m in merges:
+            ev = detect_events(z, fs, det["boundary_sd"], det["peak_sd"], det["min_duration_s"],
+                               det["max_duration_s"], restrict=nrem_mask, min_inter_event_s=m)
+            ev.update(event_spectral_stats(wide, ev["peak"], fs, spec["window_s"], spec["nfft"],
+                                           spec["search_band"], spec["background_band"]))
+            cands[m][ch] = ev
+        del z, wide
+        if i % 10 == 0:
+            print(f"  ch {ch} ({i + 1}/{len(read_ch)}, {time.time() - t0:.0f}s)", flush=True)
+    del traces
+
+    for m in merges:
+        per_channel = {}
+        for ch, ev in cands[m].items():
+            nb = nbs[ch]
+            ev["n_corroborating"] = count_corroborating(ev, [nb_events[n] for n in nb.values()], n_samples)
+            n = ev["start"].size
+            ev["shank"] = np.full(n, args.shank, dtype=int)
+            ev["channel"] = np.full(n, ch, dtype=int)
+            keep = ev["n_corroborating"] >= nbc["n_required"]
+            per_channel[ch] = {
+                "channel_id": str(rec.channel_ids[ch]),
+                "x_um": float(locs[ch, 0]),
+                "depth_um": float(locs[ch, 1]),
+                "neighbours": {k: int(v) for k, v in nb.items()},
+                "n_candidates": int(n),
+                "n_corroborating_sweep": {k: int((ev["n_corroborating"] >= k).sum()) for k in range(len(nb) + 1)},
+                "kept": stats({k: v[keep] for k, v in ev.items()}),
+            }
+        run_params = {
+            "experiment": args.experiment,
+            "lfp": src_name,
+            "probe": args.probe,
+            "shanks": args.shanks,
+            "reference": args.reference,
+            "scoring": args.scoring,
+            "band": cfg["band"],
+            "baseline_pool": pool,
+            "detection": {**det, "min_inter_event_s": m},
+            "neighbours": {k: v for k, v in nbc.items() if k != "n_required"},
+            "channels": "all",
+            "pad_s": args.pad_s,
+        }
+        run_id = hashlib.sha256(yaml.safe_dump(run_params, sort_keys=True).encode()).hexdigest()[:8]
+        root = base / "ripples" / args.reference / "events_all" / run_id
+        out_dir = root / c["label"]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        events = {k: np.concatenate([cands[m][ch][k] for ch in read_ch]) for k in cands[m][read_ch[0]]}
+        for key in ("start", "end", "peak"):
+            events[key] = events[key] + a0
+            events[f"{key}_s"] = events[key] / fs
+        np.savez(out_dir / f"shank{args.shank}.npz", **events)
+        with open(out_dir / f"shank{args.shank}.yml", "w") as f:
+            yaml.safe_dump({
+                "run_id": run_id,
+                "created": datetime.now().isoformat(timespec="seconds"),
+                "chunk": {"label": c["label"], "t_start": str(c["t_start"]), "t_end": str(c["t_end"]),
+                          "start_frame": int(c["start_frame"]), "end_frame": int(c["end_frame"])},
+                "filtered_frames": [int(a0), int(a1)],
+                "fs": float(fs),
+                "shank": args.shank,
+                "run_params": run_params,
+                "ripple_config": cfg,
+                "sources": {"lfp": [str(p) for p in src_paths], "states": str(states_path)},
+                "nrem_hours": round(float(nrem_s / 3600), 3),
+                "n_candidates": int(events["start"].size),
+                "per_channel": per_channel,
+            }, f, sort_keys=False)
+        tmp = root / f".run.yml.{os.getpid()}"
+        tmp.write_text(yaml.safe_dump({"run_id": run_id, "run_params": run_params}, sort_keys=False))
+        os.replace(tmp, root / "run.yml")
+        print(f"merge {m * 1000:g} ms -> run {run_id}: {events['start'].size} candidates on {len(read_ch)} "
+              f"channels, saved -> {out_dir}", flush=True)
+    sys.exit(0)   # the selected-channel path below does not apply
 
 # Per shank, the envelopes and the neighbours' events are computed once; only candidate detection
 # (where the merge window acts) and what depends on it are repeated per merge value.
