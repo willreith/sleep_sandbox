@@ -50,17 +50,19 @@ def classify(sw_metric, theta_metric, motion_metric, sw_thresh, startbins=12, ma
     if motion_thresh is None:
         motion_thresh = find_thresh(motion_metric, method, startbins, maxbins, grid_n,
                                     min_prominence_frac, label="motion")
-    derived_th, mov = conditioned_theta_thresh(
-        theta_metric, sw_metric, motion_metric, sw_thresh, motion_thresh, startbins, maxbins,
-        method, grid_n, theta_conditioned, min_prominence_frac, theta_exclude_mov)
-    pool = "group" if theta_exclude_mov else "non_nrem"
-    th_source = "given" if th_thresh is not None else pool if np.isfinite(derived_th) else "none"
-    if th_source == "none" and theta_fallback_all:
-        derived_th = find_thresh(theta_metric, method, startbins, maxbins, grid_n, min_prominence_frac,
-                                 label="theta|all (fallback)")
-        th_source = "all_bins" if np.isfinite(derived_th) else "none"
-    if th_thresh is None:
-        th_thresh = derived_th
+    if th_thresh is not None:
+        # A given threshold must not depend on this window's theta pool, which can be empty (an all-wake epoch).
+        mov = (sw_metric < sw_thresh) & (motion_metric > motion_thresh)   # as conditioned_theta_thresh
+        th_source = "given"
+    else:
+        th_thresh, mov = conditioned_theta_thresh(
+            theta_metric, sw_metric, motion_metric, sw_thresh, motion_thresh, startbins, maxbins,
+            method, grid_n, theta_conditioned, min_prominence_frac, theta_exclude_mov)
+        th_source = ("group" if theta_exclude_mov else "non_nrem") if np.isfinite(th_thresh) else "none"
+        if th_source == "none" and theta_fallback_all:
+            th_thresh = find_thresh(theta_metric, method, startbins, maxbins, grid_n, min_prominence_frac,
+                                    label="theta|all (fallback)")
+            th_source = "all_bins" if np.isfinite(th_thresh) else "none"
 
     nrem = sw_metric > sw_thresh
     low_motion = motion_metric < motion_thresh
